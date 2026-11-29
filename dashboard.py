@@ -1,17 +1,35 @@
+import socket
 import time
 import pandas as pd
 import requests
 import streamlit as st
 
+
+def get_local_ip() -> str:
+    """Detects the laptop's local Wi-Fi IP so mobile devices on the same network can load the stream."""
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except Exception:
+        return "127.0.0.1"
+
+
+HOST_IP = get_local_ip()
+FLASK_URL = f"http://{HOST_IP}:5000"
+
 st.set_page_config(
-    page_title="Real-Time Multi-Student Engagement & Drowsiness Tracker",
+    page_title="Real-Time Student Engagement & Drowsiness Tracker",
     layout="wide"
 )
 
-st.title("Real-Time Multi-Student Engagement & Drowsiness Tracker")
-st.caption("Computer Graphics & Image Processing | Multi-Face 468-Landmark Mesh + Lightweight 1D-CNN Head Pose")
-
-FLASK_URL = "http://127.0.0.1:5000"
+st.title("Real-Time Student Engagement & Drowsiness Tracker")
+st.caption(
+    f"Computer Graphics & Image Processing | Multi-Face 468-Landmark Mesh + Lightweight 1D-CNN Head Pose  "
+    f"|  Mobile Access: http://{HOST_IP}:8501"
+)
 
 col_video, col_stats = st.columns([1.2, 1])
 
@@ -82,6 +100,6 @@ while True:
             chart_placeholder.line_chart(df[["engagement_index"]], height=220)
 
     except requests.exceptions.RequestException:
-        alert_placeholder.warning("Waiting for Flask Vision Daemon on port 5000...")
+        alert_placeholder.warning(f"Waiting for Flask Vision Daemon at {FLASK_URL}...")
 
     time.sleep(1.0)
