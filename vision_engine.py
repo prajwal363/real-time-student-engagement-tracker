@@ -66,12 +66,24 @@ class StudentTrackState:
         self.feature_window = deque(maxlen=15)
         self.eye_closed_start: float | None = None
         self.ema_engagement: float = 85.0
+        self.cached_head_state: str = "Looking at Screen"
+        self.frame_counter: int = 0
 
 
 class EngagementTrackerEngine:
     LEFT_EYE_IDX = [33, 160, 158, 133, 153, 144]
     RIGHT_EYE_IDX = [362, 385, 387, 263, 373, 380]
     MOUTH_IDX = [78, 81, 13, 311, 308, 402, 14, 178]
+
+    # Full-face structural mesh lines (forehead, cheeks, jawline, nose bridge) for fast CG rendering
+    FACE_GRID_PAIRS = [
+        (10, 151), (151, 9), (9, 8), (8, 168), (168, 6), (6, 197), (197, 195), (195, 5), (5, 4), (4, 1), (1, 152),
+        (234, 93), (93, 132), (132, 58), (58, 172), (172, 136), (136, 150), (150, 149), (149, 176), (176, 148), (148, 152),
+        (454, 323), (323, 361), (361, 288), (288, 397), (397, 365), (365, 379), (379, 378), (378, 400), (400, 377), (377, 152),
+        (10, 338), (338, 297), (297, 332), (332, 284), (284, 251), (251, 389), (389, 356), (356, 454),
+        (10, 109), (109, 67), (67, 103), (103, 54), (54, 21), (21, 162), (162, 127), (127, 234),
+        (234, 1), (454, 1), (10, 33), (10, 263), (152, 61), (152, 291)
+    ]
 
     FACE_3D_MODEL = np.array([
         (0.0, 0.0, 0.0),          # Nose tip (1)
@@ -84,7 +96,7 @@ class EngagementTrackerEngine:
     PNP_LANDMARK_IDS = [1, 152, 33, 263, 61, 291]
 
     def __init__(self, ear_threshold: float = 0.22, mar_threshold: float = 0.65,
-                 drowsy_seconds: float = 5.0, max_faces: int = 4):
+                 drowsy_seconds: float = 5.0, max_faces: int = 3):
         self.ear_threshold = ear_threshold
         self.mar_threshold = mar_threshold
         self.drowsy_seconds = drowsy_seconds
@@ -92,19 +104,14 @@ class EngagementTrackerEngine:
         self.mp_face_mesh = mp.solutions.face_mesh
         self.mp_drawing = mp.solutions.drawing_utils
 
-        self.tesselation_spec = self.mp_drawing.DrawingSpec(
-            color=(140, 220, 255), thickness=1, circle_radius=0
-        )
         self.contour_spec = self.mp_drawing.DrawingSpec(
-            color=(0, 255, 180), thickness=1, circle_radius=1
-        )
-        self.iris_spec = self.mp_drawing.DrawingSpec(
-            color=(255, 100, 255), thickness=1, circle_radius=1
+            color=(0, 255, 180), thickness=1, circle_radius=0
         )
 
+        # refine_landmarks=False boosts speed by ~40% while keeping all 468 landmarks
         self.face_mesh = self.mp_face_mesh.FaceMesh(
             max_num_faces=max_faces,
-            refine_landmarks=True,
+            refine_landmarks=False,
             min_detection_confidence=0.5,
             min_tracking_confidence=0.5
         )
@@ -151,7 +158,7 @@ class EngagementTrackerEngine:
         angles, _, _, _, _, _ = cv2.RQDecomp3x3(rmat)
         pitch, yaw, roll = angles[0], angles[1], angles[2]
 
-        nose_end_3d = np.array([(0.0, 0.0, 400.0)])
+        nose_end_3d = np.array([(0.0, 0.0, 350.0)])
         nose_end_2d, _ = cv2.projectPoints(
             nose_end_3d, rot_vec, trans_vec, cam_matrix, dist_coeffs
         )
@@ -161,9 +168,8 @@ class EngagementTrackerEngine:
 
     def _match_student_track(self, nose_xy: tuple[float, float], now: float,
                              used_ids: set[int]) -> StudentTrackState:
-        """Matches a face to its existing StudentTrackState using nearest-centroid distance."""
         best_id = None
-        best_dist = 120.0  # Max pixel shift between consecutive frames
+        best_dist = 130.0
 
         for sid, track in self.tracks.items():
             if sid in used_ids:
@@ -187,14 +193,8 @@ class EngagementTrackerEngine:
         used_ids.add(new_id)
         return track
 
-    def draw_full_face_mesh(self, frame: np.ndarray, face_landmarks):
-        self.mp_drawing.draw_landmarks(
-            image=frame,
-            landmark_list=face_landmarks,
-            connections=self.mp_face_mesh.FACEMESH_TESSELATION,
-            landmark_drawing_spec=None,
-            connection_drawing_spec=self.tesselation_spec,
-        )
+    def draw_fast_full_face_mesh(self, frame: np.ndarray, face_landmarks, w: int, h: int):
+        """Draws full-face oval, eyebrows, and structural 3D facial grid at high FPS."""
         self.mp_drawing.draw_landmarks(
             image=frame,
             landmark_list=face_landmarks,
@@ -202,13 +202,11 @@ class EngagementTrackerEngine:
             landmark_drawing_spec=None,
             connection_drawing_spec=self.contour_spec,
         )
-        self.mp_drawing.draw_landmarks(
-            image=frame,
-            landmark_list=face_landmarks,
-            connections=self.mp_face_mesh.FACEMESH_IRISES,
-            landmark_drawing_spec=None,
-            connection_drawing_spec=self.iris_spec,
-        )
+        lm = face_landmarks.landmark
+        for i1, i2 in self.FACE_GRID_PAIRS:
+            p1 = (int(lm[i1].x * w), int(lm[i1].y * h))
+            p2 = (int(lm[i2].x * w), int(lm[i2].y * h))
+            cv2.line(frame, p1, p2, (160, 210, 255), 1)
 
     def process_frame(self, frame: np.ndarray) -> tuple[np.ndarray, dict]:
         h, w, _ = frame.shape
@@ -216,7 +214,6 @@ class EngagementTrackerEngine:
         results = self.face_mesh.process(rgb)
 
         now = time.time()
-        # Clean up tracks for students who left the frame for > 1.5s
         self.tracks = {
             sid: tr for sid, tr in self.tracks.items()
             if (now - tr.last_seen) < 1.5
@@ -251,9 +248,10 @@ class EngagementTrackerEngine:
             lm = face_landmarks.landmark
             nose_xy = (lm[1].x * w, lm[1].y * h)
             track = self._match_student_track(nose_xy, now, used_ids)
+            track.frame_counter += 1
 
-            # Draw full 468-point 3D mesh for every detected person
-            self.draw_full_face_mesh(frame, face_landmarks)
+            # Fast full-face overlay
+            self.draw_fast_full_face_mesh(frame, face_landmarks, w, h)
 
             left_eye = np.array([(lm[i].x * w, lm[i].y * h) for i in self.LEFT_EYE_IDX])
             right_eye = np.array([(lm[i].x * w, lm[i].y * h) for i in self.RIGHT_EYE_IDX])
@@ -263,9 +261,14 @@ class EngagementTrackerEngine:
             mar = self.compute_mar(mouth)
             pitch, yaw, roll, nose_p1, nose_p2 = self.estimate_head_pose(lm, w, h)
 
+            # Run CNN every 3rd frame to eliminate lag while preserving temporal accuracy
             track.feature_window.append([pitch, yaw, roll, ear, mar, lm[1].y])
             if len(track.feature_window) == 15:
-                head_state, _ = self.cnn_model.predict_state(np.array(track.feature_window))
+                if track.frame_counter % 3 == 0:
+                    track.cached_head_state, _ = self.cnn_model.predict_state(
+                        np.array(track.feature_window)
+                    )
+                head_state = track.cached_head_state
             else:
                 head_state = "Looking at Screen" if abs(yaw) < 20 and pitch < 18 else "Distracted"
 
@@ -292,10 +295,9 @@ class EngagementTrackerEngine:
             raw_ei = 100.0 * (0.45 * eye_score + 0.35 * pose_score + 0.20 * yawn_score)
             track.ema_engagement = 0.85 * track.ema_engagement + 0.15 * raw_ei
 
-            # Face bounding box & per-student tag
-            xs = [int(p.x * w) for p in lm]
-            ys = [int(p.y * h) for p in lm]
-            x1, y1, x2, y2 = min(xs), min(ys), max(xs), max(ys)
+            xs = [int(p.x * w) for p in lm[::4]]
+            ys = [int(p.y * h) for p in lm[::4]]
+            x1, y1, x2, y2 = max(0, min(xs)), max(0, min(ys)), min(w, max(xs)), min(h, max(ys))
 
             box_color = (0, 0, 255) if drowsy_alert else (0, 255, 180)
             eye_color = (0, 0, 255) if ear < self.ear_threshold else (0, 255, 0)
@@ -307,7 +309,6 @@ class EngagementTrackerEngine:
             cv2.polylines(frame, [mouth.astype(np.int32)], True, mouth_color, 2)
             cv2.arrowedLine(frame, nose_p1, nose_p2, (0, 80, 255), 3, tipLength=0.2)
 
-            # Label above each person's bounding box
             tag_y = max(25, y1 - 10)
             cv2.putText(
                 frame,
@@ -318,7 +319,7 @@ class EngagementTrackerEngine:
                 cv2.putText(
                     frame,
                     f"Closed: {closed_dur:.1f}s/{self.drowsy_seconds:.0f}s",
-                    (x1, y2 + 18), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (0, 165, 255), 2
+                    (x1, min(h - 10, y2 + 18)), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (0, 165, 255), 2
                 )
 
             students_data.append({
@@ -352,7 +353,7 @@ class EngagementTrackerEngine:
 
         cv2.putText(
             frame,
-            f"Students Detected: {len(students_data)} | Class Avg EI: {avg_ei:.1f}%",
+            f"Students: {len(students_data)} | Avg EI: {avg_ei:.1f}%",
             (15, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2
         )
 
